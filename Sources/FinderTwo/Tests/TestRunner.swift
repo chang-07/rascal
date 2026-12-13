@@ -1577,6 +1577,36 @@ final class TestRunner {
                scanRoot.fileCount == 10,
                "got=\(scanRoot.fileCount)")
 
+        // --- T44t: Open in Terminal quotes the folder for the shell ---
+        // Round-trip the command through AppleScript (as `do script` receives it),
+        // then run it in /bin/sh: the folder name must stay literal text.
+        let termMarker = sandbox.appendingPathComponent("term_injected")
+        for name in ["$(touch \(termMarker.path))", "`touch \(termMarker.path)`",
+                     "q\"; touch \(termMarker.path); echo \"", "it's \\ ok"] {
+            let dir = sandbox.appendingPathComponent("term_dirs").appendingPathComponent(name)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let literal = BrowserWindowController.appleScriptLiteral(
+                BrowserWindowController.terminalCdCommand(for: dir.path))
+            var asErr: NSDictionary?
+            let received = NSAppleScript(source: "return \(literal)")?
+                .executeAndReturnError(&asErr).stringValue ?? ""
+            let sh = Process()
+            sh.executableURL = URL(fileURLWithPath: "/bin/sh")
+            sh.arguments = ["-c", received + " && pwd -L"]
+            let shOut = Pipe()
+            sh.standardOutput = shOut
+            sh.standardError = FileHandle.nullDevice
+            try? sh.run(); sh.waitUntilExit()
+            let pwd = String(data: shOut.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+                .trimmingCharacters(in: .newlines) ?? ""
+            assert("Open in Terminal command runs nothing from the name \(name)",
+                   !FileManager.default.fileExists(atPath: termMarker.path), "command ran")
+            assert("Open in Terminal command reaches the folder \(name)",
+                   asErr == nil && pwd == dir.path,
+                   "err=\(String(describing: asErr)) pwd=\(pwd)")
+            try? FileManager.default.removeItem(at: termMarker)
+        }
+
         // --- T45: FolderSync detects new + identical files ---
         let fsA = sandbox.appendingPathComponent("fs_a")
         let fsB = sandbox.appendingPathComponent("fs_b")

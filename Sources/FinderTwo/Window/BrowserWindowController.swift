@@ -882,24 +882,23 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, Theme
             }
             return pane.currentURL
         }()
-        // Try iTerm2, then default Terminal. Escape backslash FIRST, then the
-        // quote — otherwise a directory name containing a backslash or quote can
-        // break out of the AppleScript string and inject shell via `do script`.
-        // Control characters (esp. newline) can't be escaped inside an AppleScript
-        // string literal and would terminate it early, injecting statements — so a
-        // folder named with a newline + payload is refused outright.
+        // Try iTerm2, then default Terminal. The command is built in two layers:
+        // `terminalCdCommand` single-quotes the path for the shell (so `$(…)`,
+        // backticks and `"` in a folder name stay literal), then
+        // `appleScriptLiteral` escapes that for the AppleScript string. Control
+        // characters (esp. newline) can't be escaped inside an AppleScript string
+        // literal and would end it early, so such a folder is refused outright.
         guard !dir.path.unicodeScalars.contains(where: { $0.value < 0x20 }) else {
             NSSound.beep(); return
         }
-        let path = dir.path
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
+        let command = BrowserWindowController.appleScriptLiteral(
+            BrowserWindowController.terminalCdCommand(for: dir.path))
         let iterm = """
         if application "iTerm" is running then
             tell application "iTerm"
                 activate
                 set newWindow to create window with default profile
-                tell current session of newWindow to write text "cd \\"\(path)\\""
+                tell current session of newWindow to write text \(command)
             end tell
             return "iterm"
         end if
@@ -911,11 +910,24 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, Theme
         let terminal = """
         tell application "Terminal"
             activate
-            do script "cd \\"\(path)\\""
+            do script \(command)
         end tell
         """
         NSAppleScript(source: terminal)?.executeAndReturnError(&err)
         if err != nil { NSSound.beep() }
+    }
+
+    /// `cd` to `path` with the path single-quoted for a POSIX shell. Inside
+    /// single quotes nothing is special except `'` itself, which becomes `'\''`.
+    static func terminalCdCommand(for path: String) -> String {
+        "cd '" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    /// `s` as a double-quoted AppleScript string literal. Backslash first, then
+    /// the quote, so an escaped quote can't be un-escaped.
+    static func appleScriptLiteral(_ s: String) -> String {
+        "\"" + s.replacingOccurrences(of: "\\", with: "\\\\")
+                 .replacingOccurrences(of: "\"", with: "\\\"") + "\""
     }
 
     @objc func analyzeDiskUsage(_ sender: Any?) {
