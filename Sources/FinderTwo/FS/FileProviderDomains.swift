@@ -41,6 +41,14 @@ enum FileProviderDomains {
         }
     }
 
+    /// When a provider domain is removed, macOS keeps its folder under
+    /// CloudStorage renamed with the removal date, e.g.
+    /// "iCloudDrive-iCloudDrive (2025-01-12 12:36 AM)". Finder doesn't list
+    /// these, so neither do we.
+    static func isLeftoverDomainFolder(_ name: String) -> Bool {
+        name.range(of: #" \(\d{4}-\d{2}-\d{2}[^)]*\)$"#, options: .regularExpression) != nil
+    }
+
     /// Synchronous scan, separated for testability.
     static func scan(fm: FileManager = .default) -> [Location] {
         var locations: [Location] = []
@@ -53,7 +61,8 @@ enum FileProviderDomains {
             includingPropertiesForKeys: [.isDirectoryKey],
             options: [.skipsHiddenFiles]) {
             for child in children {
-                guard (try? child.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true
+                guard (try? child.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true,
+                      !isLeftoverDomainFolder(child.lastPathComponent)
                 else { continue }
                 // Finder's pretty name ("Google Drive"), falling back to the
                 // raw folder name if localization has nothing better.

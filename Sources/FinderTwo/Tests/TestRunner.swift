@@ -2223,6 +2223,13 @@ final class TestRunner {
         assert("cloud-storage scan yields resolvable, on-disk roots",
                fpLocations.allSatisfy { FileManager.default.fileExists(atPath: $0.url.path) },
                "got=\(fpLocations.map { $0.url.path })")
+        assert("cloud-storage scan skips leftover folders of removed domains",
+               FileProviderDomains.isLeftoverDomainFolder("iCloudDrive-iCloudDrive (2025-01-12 12:36 AM)")
+                   && FileProviderDomains.isLeftoverDomainFolder("GoogleDrive-a@b.com (2024-11-03 9:58 PM)")
+                   && !FileProviderDomains.isLeftoverDomainFolder("GoogleDrive-a@b.com")
+                   && !FileProviderDomains.isLeftoverDomainFolder("Dropbox (Personal)")
+                   && !fpLocations.contains { FileProviderDomains.isLeftoverDomainFolder($0.url.lastPathComponent) },
+               "got=\(fpLocations.map { $0.url.lastPathComponent })")
         // On a machine with iCloud Drive configured the scan must find it.
         let cloudDocs = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs")
