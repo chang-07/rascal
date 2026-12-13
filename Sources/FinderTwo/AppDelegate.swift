@@ -51,6 +51,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.refreshUndoTitles()
         }
         if ProcessInfo.processInfo.environment["FT_RUN_TESTS"] == "1" {
+            HarnessDefaults.saveForRestoreAtExit()
             DispatchQueue.main.async {
                 TestRunner().runAll(appDelegate: self)
             }
@@ -59,7 +60,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Headless UI snapshot: FT_HEADLESS_TESTING=1 FT_SNAPSHOT=<outdir>
         // [FT_SNAPSHOT_PATH=<folder>] [FT_SNAPSHOT_THEMES=a,b]. See Snapshot.swift.
         if let snapDir = ProcessInfo.processInfo.environment["FT_SNAPSHOT"] {
-            DispatchQueue.main.async { Snapshot.runStandalone(outDir: snapDir, appDelegate: self) }
+            HarnessDefaults.saveForRestoreAtExit()
+            // Not DispatchQueue.main.async: runStandalone spins nested run loops
+            // to let the UI settle, and work queued with DispatchQueue.main.async
+            // (directory model, git badges, sidebar cloud rows) can't run while
+            // another main-queue block is executing. A run-loop block can.
+            RunLoop.main.perform { MainActor.assumeIsolated { Snapshot.runStandalone(outDir: snapDir, appDelegate: self) } }
             return
         }
         // Headless disk-usage probe — prints the scanner's total for a path so it
