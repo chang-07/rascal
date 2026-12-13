@@ -30,6 +30,7 @@ final class TestRunner {
 
         // --- T1: directory loads ---
         let items = pane.testCurrentItems
+        Snapshot.take(wc.window, "01-sandbox-loaded")
         assert("loads sandbox dir", items.count >= 4, "got \(items.count)")
 
         // --- T2: navigate into subdir ---
@@ -42,6 +43,7 @@ final class TestRunner {
         assert("subdir contents",
                pane.testCurrentItems.contains(where: { $0.name == "nested_file.txt" }),
                "items=\(pane.testCurrentItems.map { $0.name })")
+        Snapshot.take(wc.window, "02-subdir")
         // P1 guard: local volumes are detected as local, so navigation loads
         // synchronously (instant). Network mounts would load async to avoid
         // freezing the main thread on a slow/wedged share.
@@ -167,6 +169,18 @@ final class TestRunner {
         assert("extra pane closes",
                wc.testPaneCount == panesBefore,
                "panes=\(wc.testPaneCount)")
+        let contextTitles = pane.testFileList.contextMenu().items.map(\.title)
+        assert("Open in New Pane is directly below Open in the file context menu",
+               contextTitles.prefix(2) == ["Open", "Open in New Pane"],
+               "items=\(contextTitles.prefix(4))")
+        assert("pane action is named Open in New Pane",
+               ActionRegistry.action(id: "pane.add")?.title == "Open in New Pane",
+               "title=\(ActionRegistry.action(id: "pane.add")?.title ?? "nil")")
+        wc.testAddPane(at: subURL)
+        assert("sidebar-style Open in New Pane uses requested folder",
+               wc.testPaneCount == panesBefore + 1 && wc.testActivePane?.currentURL == subURL,
+               "panes=\(wc.testPaneCount) url=\(wc.testActivePane?.currentURL.path ?? "nil")")
+        wc.testCloseActivePane()
 
         // --- T10b: keyboard pane focus switching ---
         wc.testToggleExtraPane()   // open a second pane
@@ -306,6 +320,27 @@ final class TestRunner {
         assert("queue runs a copy to completion", qop.state == .done, "state=\(qop.state)")
         assert("queued streamed copy is byte-identical", (try? Data(contentsOf: tqOut)) == tqBytes, "bytes differ")
         assert("queue reports full progress", qop.fraction >= 0.999, "frac=\(qop.fraction)")
+        // Folder totals must use the same logical-byte unit as streamed copy
+        // progress. Allocated-size totals leave completed small-file copies with
+        // visibly partial bars.
+        let tqFolder = tqDir.appendingPathComponent("folder")
+        try? FileManager.default.createDirectory(at: tqFolder, withIntermediateDirectories: true)
+        mk(tqFolder.appendingPathComponent("small-a.txt"), "a")
+        mk(tqFolder.appendingPathComponent("small-b.txt"), "bc")
+        let tqFolderOut = tqDir.appendingPathComponent("folder-out")
+        let folderOp = TransferQueue.shared.enqueue(plan: [(tqFolder, tqFolderOut, false)], move: false)
+        waitUntil(5) { folderOp.state == .done }
+        assert("folder queue totals logical bytes", folderOp.totalBytes == 3, "total=\(folderOp.totalBytes)")
+        assert("completed folder queue counts all bytes", folderOp.bytesDone == 3, "done=\(folderOp.bytesDone)")
+        assert("completed folder queue shows full progress", folderOp.fraction >= 0.999, "frac=\(folderOp.fraction)")
+        // Terminal success remains authoritative if source metadata changes
+        // between sizing and completion.
+        let terminalOp = TransferOp(id: 2, move: false, plan: [])
+        terminalOp.totalBytes = 10
+        terminalOp.bytesDone = 6
+        terminalOp.state = .done
+        assert("done state normalizes progress to full", terminalOp.bytesDone == 10 && terminalOp.fraction == 1,
+               "done=\(terminalOp.bytesDone), frac=\(terminalOp.fraction)")
         // pause flag toggles
         TransferQueue.shared.setPaused(true)
         assert("queue pause flag sets", TransferQueue.shared.isPaused, "not paused")
@@ -596,6 +631,79 @@ final class TestRunner {
         testWC.window?.close()
         restoredWC.window?.close()
 
+        // --- T24b: multi-pane layout round-trip (pane count + divider sizes) ---
+        // Build a 3-pane window, give it a concrete size, drag the dividers to
+        // custom positions, snapshot it, then restore into a fresh window and
+        // verify the pane count and the divider fractions both survive.
+        let mpRoot = sandbox.appendingPathComponent("subdir")
+        let mpWC = BrowserWindowController(rootURL: mpRoot)
+        mpWC.window?.setContentSize(NSSize(width: 1200, height: 700))
+        mpWC.testAddPane()                      // 2 panes
+        mpWC.testActivePane?.navigate(to: sandbox)
+        mpWC.testAddPane()                      // 3 panes
+        assert("multi-pane layout starts at 3 panes", mpWC.testPaneCount == 3, "panes=\(mpWC.testPaneCount)")
+        mpWC.window?.layoutIfNeeded()
+        wait(0.05)
+        // Drag dividers to deliberately-uneven positions (defaults are even).
+        let mpSplit = mpWC.testPanesSplitView
+        if mpSplit.bounds.width > 1 {
+            mpSplit.setPosition(mpSplit.bounds.width * 0.30, ofDividerAt: 0)
+            mpSplit.setPosition(mpSplit.bounds.width * 0.60, ofDividerAt: 1)
+            mpSplit.layoutSubtreeIfNeeded()
+        }
+        let mpSnap = mpWC.sessionSnapshot()
+        let savedFractions = mpSnap["dividers"] as? [Double] ?? []
+        assert("snapshot captures one divider fraction per gap (3 panes → 2)",
+               savedFractions.count == 2, "got=\(savedFractions)")
+
+        // Round-trip the snapshot through JSON (the real persistence path) and
+        // confirm the fractions are preserved verbatim.
+        let mpData = try? JSONSerialization.data(withJSONObject: mpSnap)
+        let mpDecoded = mpData.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        let decodedFractions = (mpDecoded?["dividers"] as? [Double]) ?? []
+        assert("divider fractions survive JSON round-trip",
+               decodedFractions == savedFractions, "got=\(decodedFractions) expected=\(savedFractions)")
+
+        // Restore into a brand-new window and check the layout rebuilds.
+        let mpRestored = BrowserWindowController(rootURL: FileManager.default.homeDirectoryForCurrentUser)
+        mpRestored.window?.setContentSize(NSSize(width: 1200, height: 700))
+        mpRestored.restoreFromSnapshot(mpSnap)
+        assert("restored window rebuilds all 3 panes", mpRestored.testPaneCount == 3,
+               "panes=\(mpRestored.testPaneCount)")
+        // The restore re-applies divider fractions on a deferred layout pass; the
+        // re-snapshot must carry the same number of dividers (and, once laid out,
+        // the same fractions within tolerance).
+        mpRestored.window?.layoutIfNeeded()
+        wait(0.1)
+        let reFractions = (mpRestored.sessionSnapshot()["dividers"] as? [Double]) ?? []
+        assert("restored layout re-exposes 2 divider fractions",
+               reFractions.count == 2, "got=\(reFractions)")
+        if !savedFractions.isEmpty && !reFractions.isEmpty && mpSplit.bounds.width > 1 {
+            // Geometry assertion — only meaningful once both split views actually
+            // laid out. Tolerance covers minimum-thickness clamping at small sizes.
+            let close = zip(savedFractions, reFractions).allSatisfy { abs($0 - $1) < 0.08 }
+            assert("restored divider positions match the saved layout", close,
+                   "saved=\(savedFractions) restored=\(reFractions)")
+        }
+        mpWC.window?.close()
+        mpRestored.window?.close()
+
+        // --- T24c: SessionStore (auto last-session) save / load round-trip ---
+        let sessWC = BrowserWindowController(rootURL: sandbox)
+        sessWC.testAddPane()
+        let sessSnap = sessWC.sessionSnapshot()
+        SessionStore.save(sessSnap)
+        let sessLoaded = SessionStore.load()
+        assert("SessionStore persists a saved session", sessLoaded != nil, "nil")
+        let sessLoadedPaneCount = (sessLoaded?["panes"] as? [Any])?.count ?? 0
+        assert("SessionStore round-trips the pane set", sessLoadedPaneCount == 2, "got=\(sessLoadedPaneCount)")
+        SessionStore.clear()
+        assert("SessionStore.clear removes the saved session", SessionStore.load() == nil, "still present")
+        // An empty/paneless snapshot must clear rather than persist garbage.
+        SessionStore.save(["panes": [[String: Any]]()])
+        assert("SessionStore ignores an empty snapshot", SessionStore.load() == nil, "stored empty")
+        sessWC.window?.close()
+
         // --- T25: Theme switching ---
         let initialTheme = ThemeManager.shared.current.id
         ThemeManager.shared.setTheme(id: "midnight")
@@ -711,10 +819,12 @@ final class TestRunner {
         }
         pane.navigate(to: sandbox); pane.testReloadSync()
 
-        // --- T32: Hotbar default config has 10 items ---
+        // --- T32: Hotbar default config includes all core quick actions ---
         let hotbarIds = HotbarView.defaultIds()
-        assert("hotbar default has 10 buttons",
-               hotbarIds.count == 10, "count=\(hotbarIds.count)")
+        assert("hotbar default has 11 buttons",
+               hotbarIds.count == 11, "count=\(hotbarIds.count)")
+        assert("hotbar defaults include Add to Favorites",
+               hotbarIds.contains("file.add-favorite"), "missing")
         for id in hotbarIds {
             assert("hotbar id resolves: \(id)",
                    ActionRegistry.action(id: id) != nil,
@@ -1225,7 +1335,21 @@ final class TestRunner {
         assert("sidebar bookmark de-duplicates",
                SidebarBookmarks.all().filter { $0.path == bmURL.path }.count == 1,
                "duplicated")
+        let bmURL2 = sandbox.appendingPathComponent("bookmarkme-too")
+        try? FileManager.default.createDirectory(at: bmURL2, withIntermediateDirectories: true)
+        SidebarBookmarks.remove(bmURL2)
+        SidebarBookmarks.add(bmURL2)
+        let favoritesBeforeMove = SidebarBookmarks.ordered(defaults: [])
+        SidebarBookmarks.insert([bmURL2], at: 0, among: favoritesBeforeMove)
+        assert("sidebar favorite drag order persists",
+               SidebarBookmarks.ordered(defaults: []).first?.path == bmURL2.path,
+               "got=\(SidebarBookmarks.ordered(defaults: []).map(\.lastPathComponent))")
+        SidebarBookmarks.setCustomTitle("Pinned Test", for: bmURL2)
+        assert("sidebar favorite custom label persists",
+               SidebarBookmarks.customTitle(for: bmURL2) == "Pinned Test", "missing")
+        SidebarBookmarks.setCustomTitle(nil, for: bmURL2)
         SidebarBookmarks.remove(bmURL)
+        SidebarBookmarks.remove(bmURL2)
         assert("sidebar bookmark removed", !SidebarBookmarks.contains(bmURL), "still present")
 
         // --- T42f2: smart folders (saved searches) ---
@@ -1388,12 +1512,21 @@ final class TestRunner {
         pane.navigate(to: sandbox); pane.testReloadSync()
 
         // --- T42g: view/layout setting defaults ---
-        for k in ["FinderTwo.typeToSelect", "FinderTwo.showStatusBar", "FinderTwo.showPathBar"] {
+        for k in ["FinderTwo.typeToSelect", "FinderTwo.showStatusBar", "FinderTwo.showPathBar",
+                  "FinderTwo.pathBarPosition"] {
             UserDefaults.standard.removeObject(forKey: k)
         }
         assert("typeToSelect defaults off", Settings.typeToSelect == false, "got \(Settings.typeToSelect)")
         assert("showStatusBar defaults on", Settings.showStatusBar == true, "got \(Settings.showStatusBar)")
         assert("showPathBar defaults on", Settings.showPathBar == true, "got \(Settings.showPathBar)")
+        assert("pathBarPosition defaults to bottom", Settings.pathBarPosition == .bottom,
+               "got \(Settings.pathBarPosition)")
+        Settings.pathBarPosition = .top; wait(0.02)
+        assert("path bar moves to top live", pane.testPathBarPosition == .top,
+               "got \(pane.testPathBarPosition)")
+        Settings.pathBarPosition = .bottom; wait(0.02)
+        assert("path bar moves to bottom live", pane.testPathBarPosition == .bottom,
+               "got \(pane.testPathBarPosition)")
 
         // --- T42g2: spring-loaded folder settings ---
         for k in ["FinderTwo.springLoadedFolders", "FinderTwo.springLoadDelay"] {
@@ -1511,6 +1644,142 @@ final class TestRunner {
                lsEntries.contains { $0.name == "my folder" && $0.isDirectory },
                "got=\(lsEntries.map { $0.name })")
 
+        // --- T45d: SFTPLocation URL<->connection round-trip + FileItem.remote ---
+        let sconn = SFTPClient.Connection(user: "deploy", host: "box.example.com", port: 2222, remotePath: "~")
+        let surl = SFTPLocation.url(sconn, path: "/var/www/site")
+        assert("SFTPLocation builds a remote sftp:// URL",
+               surl.scheme == "sftp" && SFTPLocation.isRemote(surl),
+               "got=\(surl.absoluteString)")
+        if let parsed = SFTPLocation.parse(surl) {
+            assert("SFTPLocation round-trips user/host/port/path",
+                   parsed.conn.user == "deploy" && parsed.conn.host == "box.example.com"
+                   && parsed.conn.port == 2222 && parsed.path == "/var/www/site",
+                   "got=\(parsed.conn.user)@\(parsed.conn.host):\(parsed.conn.port) \(parsed.path)")
+        } else {
+            assert("SFTPLocation round-trips user/host/port/path", false, "parse returned nil")
+        }
+        let url22 = SFTPLocation.url(user: "u", host: "h", port: 22, path: "/a b/c")
+        assert("SFTPLocation defaults port 22 and round-trips a spaced path",
+               SFTPLocation.parse(url22)?.conn.port == 22 && SFTPLocation.parse(url22)?.path == "/a b/c",
+               "got=\(SFTPLocation.parse(url22).map { "\($0.conn.port) \($0.path)" } ?? "nil")")
+        assert("SFTPLocation.isRemote is false for a local file URL",
+               !SFTPLocation.isRemote(sandbox), "sandbox flagged remote")
+        let rfile = FileItem.remote(name: "notes.md", isDirectory: false, size: 42, parent: surl)
+        assert("FileItem.remote maps name/size/ext and nests the URL",
+               rfile.name == "notes.md" && rfile.size == 42 && rfile.ext == "md"
+               && !rfile.isDirectory && rfile.url.absoluteString.hasSuffix("/var/www/site/notes.md"),
+               "got=\(rfile.url.absoluteString) size=\(rfile.size) ext=\(rfile.ext)")
+        let rdir = FileItem.remote(name: ".hidden", isDirectory: true, size: -1, parent: surl)
+        assert("FileItem.remote flags dotfiles hidden, dirs as size -1",
+               rdir.isHidden && rdir.isDirectory && rdir.size == -1,
+               "hidden=\(rdir.isHidden) dir=\(rdir.isDirectory) size=\(rdir.size)")
+
+        // --- T45g: `~` is not shell-expanded by sftp, so it must not be cd'd to ---
+        assert("SFTP omits cd entirely for the home path",
+               SFTPClient.testCdLine("~").isEmpty && SFTPClient.testCdLine("").isEmpty
+               && SFTPClient.testCdLine("~/").isEmpty,
+               "got=[\(SFTPClient.testCdLine("~"))]")
+        assert("SFTP maps ~/sub to a cd relative to the home start dir",
+               SFTPClient.testCdLine("~/Documents") == "cd \"Documents\"\n",
+               "got=[\(SFTPClient.testCdLine("~/Documents"))]")
+        assert("SFTP keeps an absolute path as-is",
+               SFTPClient.testCdLine("/var/www") == "cd \"/var/www\"\n",
+               "got=[\(SFTPClient.testCdLine("/var/www"))]")
+
+        // --- T45h: LIVE SFTP end-to-end (opt in with FT_LIVE_SFTP=user@host) ---
+        if let live = ProcessInfo.processInfo.environment["FT_LIVE_SFTP"] {
+            let bits = live.split(separator: "@", maxSplits: 1).map(String.init)
+            if bits.count == 2 {
+                let conn = SFTPClient.Connection(user: bits[0], host: bits[1], port: 22, remotePath: "~")
+                let abs = SFTPClient.realpath(conn, path: "~")
+                assert("LIVE: realpath resolves the remote home to an absolute path",
+                       abs?.hasPrefix("/") == true, "got=\(abs ?? "nil")")
+                let entries = SFTPClient.list(conn, path: abs ?? "~")
+                assert("LIVE: list returns entries from the remote home",
+                       !entries.isEmpty, "got \(entries.count) entries")
+                assert("LIVE: listing includes at least one directory",
+                       entries.contains { $0.isDirectory }, "no directories parsed")
+                // Full pipeline: sftp:// URL -> DirectoryModel remote branch -> FileItems
+                let liveURL = SFTPLocation.url(conn, path: abs ?? "/")
+                let liveModel = DirectoryModel(url: liveURL)
+                // Synchronous hook: the live load hops ioQueue -> main, and a
+                // main-queue apply can't drain re-entrantly inside this nested
+                // FT_RUN_TESTS run loop (see testApplyComputeSync).
+                let liveCount = liveModel.testLoadRemoteSync()
+                assert("LIVE: DirectoryModel populates items from an sftp:// URL",
+                       liveCount > 0 && !liveModel.items.isEmpty,
+                       "items=\(liveModel.items.count) raw=\(liveModel.rawItems.count) "
+                       + "url=\(liveURL.absoluteString)")
+                assert("LIVE: hidden dotfiles are filtered out of the remote listing",
+                       liveModel.items.allSatisfy { !$0.name.hasPrefix(".") }
+                       && liveModel.rawItems.contains { $0.name.hasPrefix(".") },
+                       "raw=\(liveModel.rawItems.count) shown=\(liveModel.items.count)")
+                assert("LIVE: every remote item carries an sftp:// URL",
+                       liveModel.items.allSatisfy { $0.url.scheme == "sftp" },
+                       "non-sftp URLs present")
+                assert("LIVE: remote child URLs nest under the parent path",
+                       liveModel.items.allSatisfy { $0.url.absoluteString.contains(abs ?? "/") },
+                       "child URL not nested under parent")
+                // Real transfer through the app's own download path — this is
+                // what double-clicking a remote file does.
+                if let small = entries.first(where: { !$0.isDirectory && $0.size > 0 && $0.size < 200_000 }) {
+                    let dst = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("ft-live-download.bin")
+                    try? FileManager.default.removeItem(at: dst)
+                    let remoteFile = ((abs ?? "") as NSString).appendingPathComponent(small.name)
+                    let ok = SFTPClient.download(conn, remotePath: remoteFile, to: dst)
+                    let bytes = (try? Data(contentsOf: dst))?.count ?? 0
+                    assert("LIVE: download fetches a real remote file",
+                           ok && bytes > 0,
+                           "ok=\(ok) bytes=\(bytes) remote=\(remoteFile)")
+                    try? FileManager.default.removeItem(at: dst)
+                }
+
+                // --- Remote WRITE round-trip, confined to a scratch dir in /tmp ---
+                let probeRoot = "/tmp/rascal-live-probe"
+                _ = SFTPClient.removeDirectory(conn, path: probeRoot)     // clean slate
+                assert("LIVE: mkdir creates a remote directory",
+                       SFTPClient.makeDirectory(conn, path: probeRoot), "mkdir failed")
+                let probeURL = SFTPLocation.url(conn, path: probeRoot)
+
+                let madeURL = RemoteFileOps.newFolder(in: probeURL)
+                assert("LIVE: newFolder creates a folder on the server",
+                       madeURL != nil, "newFolder returned nil")
+                if let madeURL {
+                    let renamed = RemoteFileOps.rename(madeURL, to: "renamed-probe")
+                    assert("LIVE: rename moves a remote entry",
+                           renamed != nil
+                           && SFTPClient.exists(conn, path: probeRoot + "/renamed-probe"),
+                           "rename failed")
+                }
+
+                let localProbe = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("ft-upload-probe.txt")
+                try? Data("hello from rascal".utf8).write(to: localProbe)
+                assert("LIVE: upload copies a local file to the server",
+                       RemoteFileOps.upload([localProbe], into: probeURL)
+                       && SFTPClient.exists(conn, path: probeRoot + "/ft-upload-probe.txt"),
+                       "upload failed")
+                try? FileManager.default.removeItem(at: localProbe)
+
+                // Exercise the exact function the UI delete actions call.
+                let delFile = probeRoot + "/ft-upload-probe.txt"
+                assert("LIVE: RemoteFileOps.delete removes a remote FILE",
+                       RemoteFileOps.delete([SFTPLocation.url(conn, path: delFile)])
+                       && !SFTPClient.exists(conn, path: delFile),
+                       "file delete failed")
+                let delDir = probeRoot + "/renamed-probe"
+                assert("LIVE: RemoteFileOps.delete removes a remote FOLDER",
+                       RemoteFileOps.delete([SFTPLocation.url(conn, path: delDir)])
+                       && !SFTPClient.exists(conn, path: delDir),
+                       "folder delete failed")
+
+                assert("LIVE: recursive delete removes a non-empty remote tree",
+                       SFTPClient.removeDirectory(conn, path: probeRoot)
+                       && !SFTPClient.exists(conn, path: probeRoot),
+                       "recursive delete failed")
+            }
+        }
         // --- T45d: LayoutMetrics default / override / clamp / cache / reset ---
         LayoutMetrics.resetAll()
         assert("LayoutMetrics returns the built-in default when unset",
@@ -2000,6 +2269,61 @@ final class TestRunner {
         assert("palette filter finds tab actions",
                filteredPalette.contains { $0.title.localizedCaseInsensitiveContains("tab") },
                "got=\(filteredPalette.map(\.title))")
+        // Hidden keywords: the title says "Connect to Server…", but people look
+        // for it by protocol name.
+        for term in ["sftp", "ssh", "remote"] {
+            let hits = CommandPaletteController.testFilter(entriesAll, query: term)
+            assert("palette finds Connect to Server by “\(term)”",
+                   hits.contains { $0.title.localizedCaseInsensitiveContains("Connect to Server") },
+                   "got=\(hits.prefix(5).map(\.title))")
+        }
+        let smbHits = CommandPaletteController.testFilter(entriesAll, query: "smb")
+        assert("palette finds Mount Network Volume by “smb”",
+               smbHits.contains { $0.title.localizedCaseInsensitiveContains("Mount Network Volume") },
+               "got=\(smbHits.prefix(5).map(\.title))")
+
+        // --- T53b: ⌫ delete shortcuts use backspace (0x08), not forward-delete ---
+        // The physical delete key sends 0x08; menu key-equivalent matching is
+        // exact, so the old 0x7F (NSDeleteCharacter = ⌦) never fired on ⌘⌫.
+        let backspace = String(UnicodeScalar(NSBackspaceCharacter)!)   // 0x08
+        let forwardDelete = String(UnicodeScalar(NSDeleteCharacter)!)  // 0x7F
+        for id in ["file.trash", "file.delete-immediately", "file.empty-trash"] {
+            let key = ActionRegistry.shortcut(for: id)?.key
+            assert("\(id) uses the backspace key, not forward-delete",
+                   key == backspace && key != forwardDelete,
+                   "got key U+\(key.map { String(format: "%04X", $0.unicodeScalars.first!.value) } ?? "nil")")
+        }
+        // And it propagates through the real menu-building path (routed()).
+        func allMenuItems(_ menu: NSMenu?) -> [NSMenuItem] {
+            guard let menu else { return [] }
+            return menu.items.flatMap { [$0] + allMenuItems($0.submenu) }
+        }
+        let trashItem = allMenuItems(NSApp.mainMenu).first { $0.title == "Move to Trash" }
+        if let trashItem {
+            assert("Move to Trash menu item binds ⌘ + backspace",
+                   trashItem.keyEquivalent == backspace
+                   && trashItem.keyEquivalentModifierMask == [.command],
+                   "keyEquiv=U+\(trashItem.keyEquivalent.unicodeScalars.first.map { String(format: "%04X", $0.value) } ?? "none") mask=\(trashItem.keyEquivalentModifierMask.rawValue)")
+            // Synthesizing the real ⌘⌫ event now matches; the old 0x7F did not.
+            let hit = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command],
+                                       timestamp: 0, windowNumber: 0, context: nil,
+                                       characters: backspace, charactersIgnoringModifiers: backspace,
+                                       isARepeat: false, keyCode: 51)
+            let miss = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command],
+                                        timestamp: 0, windowNumber: 0, context: nil,
+                                        characters: forwardDelete, charactersIgnoringModifiers: forwardDelete,
+                                        isARepeat: false, keyCode: 51)
+            let probe = NSMenu()
+            let mirror = NSMenuItem(title: "probe", action: nil, keyEquivalent: trashItem.keyEquivalent)
+            mirror.keyEquivalentModifierMask = trashItem.keyEquivalentModifierMask
+            probe.addItem(mirror)
+            assert("⌘⌫ (backspace) matches the trash shortcut; ⌘⌦ does not",
+                   hit.map { probe.performKeyEquivalent(with: $0) } == true
+                   && miss.map { probe.performKeyEquivalent(with: $0) } == false,
+                   "hit=\(hit.map { probe.performKeyEquivalent(with: $0) } ?? false)")
+        } else {
+            assert("Move to Trash menu item exists", false, "not found in main menu")
+        }
 
         // --- T54: SearchSheet fuzzy filter is correct ---
         let fnames = ["alpha_one.txt", "alpha_two.txt", "beta.txt", "gamma.md"]
@@ -2152,6 +2476,7 @@ final class TestRunner {
                "filter changed: \(pane.testModel.filterText)")
         assert("File list focused on Return", pane.view.window?.firstResponder === pane.testFileList.tableView,
                "file list not focused")
+        Snapshot.take(wc.window, "03-vim-filter-accepted")
         
         // Check that Esc cancels search and returns focus to the file list
         pane.testFocusSearchField()
@@ -2337,8 +2662,10 @@ final class TestRunner {
             .testEntryTitles ?? []
         assert("sidebar contains Documents",
                entries.contains("Documents"), "entries=\(entries)")
-        assert("sidebar contains Macintosh HD",
-               entries.contains("Macintosh HD"), "entries=\(entries)")
+        let startupVolume = URL(fileURLWithPath: "/")
+        assert("sidebar contains the startup volume",
+               wc.sidebarVC.testLocationURLs.contains { samePath($0, startupVolume) },
+               "locations=\(wc.sidebarVC.testLocationURLs.map(\.path))")
 
         // --- T58b: Settings round-trips + appearance overrides ---
         let origDensity = Settings.density
@@ -2591,6 +2918,49 @@ final class TestRunner {
         assert("folder tree roots include the home folder",
                liveSidebar.testTreeRootTitles.contains(NSUserName()),
                "roots=\(liveSidebar.testTreeRootTitles)")
+        liveSidebar.testSetSection("Locations", expanded: false)
+        liveSidebar.testReloadBookmarks()
+        assert("favorite reload preserves collapsed sidebar sections",
+               !liveSidebar.testIsSectionExpanded("Locations"),
+               "Locations expanded after Favorites reload")
+        assert("sidebar categories and supported folder rows are draggable",
+               liveSidebar.testCanDragSection("Favorites")
+                   && liveSidebar.testCanDragFirstEntry(in: "Favorites")
+                   && liveSidebar.testCanDragFirstEntry(in: "Locations")
+                   && liveSidebar.testCanDragFirstFolderRoot(),
+               "section/folder drag-source boundary failed")
+        assert("sidebar drag feedback keeps group rows stable",
+               liveSidebar.testDragFeedbackIsRegular,
+               "sidebar is using gap feedback")
+
+        let originalSectionOrder = liveSidebar.testSectionTitles
+        if let firstSection = originalSectionOrder.first {
+            SidebarLayout.moveSection(firstSection, toVisibleIndex: originalSectionOrder.count,
+                                      among: originalSectionOrder)
+            assert("sidebar category order persists",
+                   liveSidebar.testSectionTitles.last == firstSection,
+                   "order=\(liveSidebar.testSectionTitles)")
+            for (index, title) in originalSectionOrder.enumerated() {
+                SidebarLayout.moveSection(title, toVisibleIndex: index,
+                                          among: liveSidebar.testSectionTitles)
+            }
+        }
+
+        SidebarLayout.removeLocation(treeRoot)
+        SidebarLayout.insertLocations([treeRoot], at: liveSidebar.testLocationURLs.count,
+                                      among: liveSidebar.testLocationURLs)
+        assert("folder can be pinned into Locations",
+               liveSidebar.testLocationURLs.contains { samePath($0, treeRoot) },
+               "locations=\(liveSidebar.testLocationURLs.map(\.path))")
+        SidebarLayout.removeLocation(treeRoot)
+
+        SidebarLayout.removeFolderRoot(treeRoot)
+        SidebarLayout.insertFolderRoots([treeRoot], at: liveSidebar.testFolderRootURLs.count,
+                                        among: liveSidebar.testFolderRootURLs)
+        assert("folder can be pinned as a Folders root",
+               liveSidebar.testFolderRootURLs.contains { samePath($0, treeRoot) },
+               "roots=\(liveSidebar.testFolderRootURLs.map(\.path))")
+        SidebarLayout.removeFolderRoot(treeRoot)
     }
 
     /// Drive the new-window path repeatedly and assert each call produces a
@@ -2628,6 +2998,43 @@ final class TestRunner {
         assert("each new window has its own pane",
                panes.count == n && distinctPanes.count == n,
                "panes=\(panes.count) distinct=\(distinctPanes.count)")
+
+        // A title-bar drop uses the same merge operation below. Preserve the
+        // donor's tabs/panes and close its source window only after it fits.
+        let receiver = recent[0]
+        let donor = recent[1]
+        let invalidDonor = recent[2]
+        let missingTab = sandbox.appendingPathComponent("join-missing-tab")
+        try? FileManager.default.createDirectory(at: missingTab, withIntermediateDirectories: true)
+        invalidDonor.testActivePane?.newTab(at: missingTab)
+        try? FileManager.default.removeItem(at: missingTab)
+        let receiverPanesBeforeInvalidJoin = receiver.testPaneCount
+        let didJoinWithMissingTab = invalidDonor.testJoinWindow(into: receiver)
+        assert("joining refuses rather than dropping a missing tab",
+               !didJoinWithMissingTab && receiver.testPaneCount == receiverPanesBeforeInvalidJoin,
+               "joined=\(didJoinWithMissingTab) receiver=\(receiver.testPaneCount)")
+
+        donor.testActivePane?.newTab(at: sandbox)
+        donor.testAddPane()
+        let receiverPanesBeforeJoin = receiver.testPaneCount
+        let donorPanesBeforeJoin = donor.testPaneCount
+        let didJoin = donor.testJoinWindow(into: receiver)
+        wait(0.05)
+        assert("joining a window appends every donor pane",
+               didJoin && receiver.testPaneCount == receiverPanesBeforeJoin + donorPanesBeforeJoin,
+               "joined=\(didJoin) receiver=\(receiver.testPaneCount) donor=\(donorPanesBeforeJoin)")
+        assert("joining a window preserves donor tabs",
+               receiver.testAllPanes.suffix(donorPanesBeforeJoin).contains { $0.testTabCount == 2 },
+               "tabs=\(receiver.testAllPanes.suffix(donorPanesBeforeJoin).map(\.testTabCount))")
+
+        // Joining never evicts an existing pane to make room for another one.
+        receiver.testAddPane()   // receiver now has the four-pane maximum
+        let overflowSource = invalidDonor
+        let panesBeforeOverflowJoin = receiver.testPaneCount
+        let didOverflowJoin = overflowSource.testJoinWindow(into: receiver)
+        assert("joining beyond four panes refuses without changing destination",
+               !didOverflowJoin && receiver.testPaneCount == panesBeforeOverflowJoin,
+               "joined=\(didOverflowJoin) receiver=\(receiver.testPaneCount)")
 
         // Clean up the windows this test opened.
         for w in NSApp.windows { w.close() }
@@ -3161,6 +3568,24 @@ final class TestRunner {
         }
         wc5.window?.close()
 
+        // --- GI-3b: each tab restores only its own selection ---
+        let tabA = mkdir("s3b/A"); let tabB = mkdir("s3b/B")
+        mkfile(tabA, "only-a.txt"); mkfile(tabB, "only-b.txt")
+        let wc3b = BrowserWindowController(rootURL: tabA); _ = wc3b.window
+        if let p = wc3b.testActivePane {
+            p.setViewMode(.list); p.testReloadSync()
+            if let item = p.testCurrentItems.first(where: { $0.name == "only-a.txt" }) { p.testSelectItem(item) }
+            p.newTab(at: tabB); p.testReloadSync()
+            if let item = p.testCurrentItems.first(where: { $0.name == "only-b.txt" }) { p.testSelectItem(item) }
+            p.selectTab(at: 0)
+            assert("switching back restores tab A selection", p.selectedURLs().map(\.lastPathComponent) == ["only-a.txt"],
+                   "sel=\(p.selectedURLs().map { $0.lastPathComponent })")
+            p.selectTab(at: 1)
+            assert("switching forward restores tab B selection", p.selectedURLs().map(\.lastPathComponent) == ["only-b.txt"],
+                   "sel=\(p.selectedURLs().map { $0.lastPathComponent })")
+        }
+        wc3b.window?.close()
+
         // --- GI-4 (S8): per-folder view memory across navigate-away-and-back ---
         let a8 = mkdir("s8/A"); mkfile(a8, "a.txt")
         let b8 = mkdir("s8/B"); mkfile(b8, "b.txt")
@@ -3543,6 +3968,10 @@ final class TestRunner {
             wcXp.moveToOtherPane(nil)
             let moved = waitUntil(3) { fm.fileExists(atPath: xR.appendingPathComponent("doc.txt").path) && !fm.fileExists(atPath: xfile.path) }
             assert("F6 move-to-other-pane lands in the +1 pane (move)", moved, "not moved to R")
+            // The queue records undo from the worker just AFTER the moved file
+            // becomes observable — wait for the log too, or slow machines (VMs,
+            // loaded CI hosts) can check canUndo inside that gap and flake.
+            _ = waitUntil(3) { FileActionLog.shared.canUndo }
             assert("cross-pane move records undo", FileActionLog.shared.canUndo, "no undo")
             wcXp.fileUndo(nil); wait(0.3)
             assert("undo of a cross-pane move restores the source pane's file",
