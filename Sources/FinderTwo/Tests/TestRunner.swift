@@ -266,6 +266,66 @@ final class TestRunner {
                FileManager.default.fileExists(atPath: xCopied.path), "not copied")
         assert("transfer (copy) leaves the source in place",
                FileManager.default.fileExists(atPath: xSrc.path), "source vanished")
+        // Transfers: same-named sources keep both, symlinks stay symlinks,
+        // Finder tags survive a streamed copy.
+        func xferWait(until cond: () -> Bool) {
+            let deadline = Date(timeIntervalSinceNow: 3)
+            while !cond() && Date() < deadline {
+                RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.01))
+            }
+        }
+        let dupA = foDir.appendingPathComponent("dupA"), dupB = foDir.appendingPathComponent("dupB")
+        try? FileManager.default.createDirectory(at: dupA, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: dupB, withIntermediateDirectories: true)
+        try? "first".write(to: dupA.appendingPathComponent("IMG.txt"), atomically: true, encoding: .utf8)
+        try? "second".write(to: dupB.appendingPathComponent("IMG.txt"), atomically: true, encoding: .utf8)
+        let dupDst = sandbox.appendingPathComponent("xfer_dup_dest")
+        try? FileManager.default.createDirectory(at: dupDst, withIntermediateDirectories: true)
+        FileOps.transfer([dupA.appendingPathComponent("IMG.txt"), dupB.appendingPathComponent("IMG.txt")],
+                         into: dupDst, move: false)
+        let dup2 = dupDst.appendingPathComponent("IMG 2.txt")
+        xferWait { FileManager.default.fileExists(atPath: dup2.path) }
+        let dupContents = Set(["IMG.txt", "IMG 2.txt"].compactMap {
+            try? String(contentsOf: dupDst.appendingPathComponent($0), encoding: .utf8) })
+        assert("transfer keeps both same-named sources", dupContents == ["first", "second"],
+               "got=\(dupContents)")
+
+        let linkSrc = foDir.appendingPathComponent("linkpkg")
+        try? FileManager.default.createDirectory(at: linkSrc.appendingPathComponent("Versions/A"),
+                                                 withIntermediateDirectories: true)
+        try? "bin".write(to: linkSrc.appendingPathComponent("Versions/A/tool"), atomically: true, encoding: .utf8)
+        try? FileManager.default.createSymbolicLink(atPath: linkSrc.appendingPathComponent("Versions/Current").path,
+                                                    withDestinationPath: "A")
+        try? FileManager.default.createSymbolicLink(atPath: linkSrc.appendingPathComponent("tool").path,
+                                                    withDestinationPath: "Versions/Current/tool")
+        let linkDst = sandbox.appendingPathComponent("xfer_link_dest")
+        try? FileManager.default.createDirectory(at: linkDst, withIntermediateDirectories: true)
+        FileOps.transfer([linkSrc], into: linkDst, move: false)
+        let linkCopy = linkDst.appendingPathComponent("linkpkg")
+        let linkTool = linkCopy.appendingPathComponent("tool").path
+        xferWait { (try? FileManager.default.destinationOfSymbolicLink(atPath: linkTool)) != nil }
+        assert("transfer copies a folder symlink as a symlink",
+               (try? FileManager.default.destinationOfSymbolicLink(
+                    atPath: linkCopy.appendingPathComponent("Versions/Current").path)) == "A", "not a link")
+        assert("transfer copies a file symlink as a symlink",
+               (try? FileManager.default.destinationOfSymbolicLink(atPath: linkTool)) == "Versions/Current/tool",
+               "not a link")
+        assert("copied symlinks still resolve",
+               (try? String(contentsOfFile: linkTool, encoding: .utf8)) == "bin", "dangling")
+
+        let tagSrc = foDir.appendingPathComponent("tagged.txt")
+        try? "t".write(to: tagSrc, atomically: true, encoding: .utf8)
+        let tagName = "com.apple.metadata:_kMDItemUserTags"
+        let tagPlist = try? PropertyListSerialization.data(fromPropertyList: ["Red\n6"], format: .binary, options: 0)
+        _ = tagPlist?.withUnsafeBytes { setxattr(tagSrc.path, tagName, $0.baseAddress, $0.count, 0, 0) }
+        let tagDst = sandbox.appendingPathComponent("xfer_tag_dest")
+        try? FileManager.default.createDirectory(at: tagDst, withIntermediateDirectories: true)
+        FileOps.transfer([tagSrc], into: tagDst, move: false)
+        let tagCopy = tagDst.appendingPathComponent("tagged.txt").path
+        xferWait { getxattr(tagCopy, tagName, nil, 0, 0, 0) > 0 }
+        assert("transfer keeps Finder tags on a copied file",
+               getxattr(tagCopy, tagName, nil, 0, 0, 0) > 0, "tags dropped")
+
         // New Folder with Selection moves the items into a fresh folder.
         let g1 = foDir.appendingPathComponent("g1.txt"); let g2 = foDir.appendingPathComponent("g2.txt")
         try? "a".write(to: g1, atomically: true, encoding: .utf8)

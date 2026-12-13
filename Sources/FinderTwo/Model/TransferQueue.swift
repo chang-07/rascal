@@ -227,6 +227,10 @@ final class TransferQueue {
             } else if op.move && sameVolume(step.src, step.dst) {
                 ok = (try? fm.moveItem(at: step.src, to: step.dst)) != nil
                 if ok { op.bytesDone += stepBytes }
+            } else if isSymlink(step.src) {
+                ok = copySymlink(step.src, to: step.dst)
+                if ok && op.move { try? fm.removeItem(at: step.src) }
+                if ok { op.bytesDone += stepBytes }
             } else if isDir(step.src) {
                 ok = copyTree(step.src, into: step.dst, op: op)
                 if ok && op.move { try? fm.removeItem(at: step.src) }
@@ -294,8 +298,10 @@ final class TransferQueue {
 
     private func copyFile(_ src: URL, to dst: URL, op: TransferOp) -> Bool {
         guard let input = InputStream(url: src) else { return false }
-        fm.createFile(atPath: dst.path, contents: nil)
-        guard let out = try? FileHandle(forWritingTo: dst) else { input.close(); return false }
+        // Create exclusively: never truncate a file that is already there.
+        let fd = open(dst.path, O_WRONLY | O_CREAT | O_EXCL, 0o644)
+        guard fd >= 0 else { return false }
+        let out = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         input.open()
         defer { input.close(); try? out.close() }
         let cap = 256 * 1024
@@ -311,7 +317,9 @@ final class TransferQueue {
             op.bytesDone += Int64(n)
             notify(force: false)
         }
-        // Preserve mode + modification date.
+        // Keep extended attributes (Finder tags, quarantine, resource forks) and
+        // ACLs, then mode + modification date.
+        _ = copyfile(src.path, dst.path, nil, copyfile_flags_t(COPYFILE_METADATA))
         if let attrs = try? fm.attributesOfItem(atPath: src.path) {
             var keep: [FileAttributeKey: Any] = [:]
             if let m = attrs[.posixPermissions] { keep[.posixPermissions] = m }
@@ -329,7 +337,8 @@ final class TransferQueue {
         for child in kids {
             if op.cancelFlag.value { return false }
             let target = dst.appendingPathComponent(child.lastPathComponent)
-            if isDir(child) { if !copyTree(child, into: target, op: op) { ok = false } }
+            if isSymlink(child) { if !copySymlink(child, to: target) { ok = false } }
+            else if isDir(child) { if !copyTree(child, into: target, op: op) { ok = false } }
             else { if !copyFile(child, to: target, op: op) { ok = false } }
         }
         return ok
@@ -339,6 +348,18 @@ final class TransferQueue {
 
     private func isDir(_ url: URL) -> Bool {
         (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+    }
+
+    private func isSymlink(_ url: URL) -> Bool {
+        (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true
+    }
+
+    /// Recreate a symlink as a symlink. Following it would copy the target
+    /// instead (and fail outright for a link to a folder), which breaks app
+    /// bundles and frameworks (`Versions/Current`).
+    private func copySymlink(_ src: URL, to dst: URL) -> Bool {
+        guard let target = try? fm.destinationOfSymbolicLink(atPath: src.path) else { return false }
+        return (try? fm.createSymbolicLink(atPath: dst.path, withDestinationPath: target)) != nil
     }
 
     private func sameVolume(_ a: URL, _ b: URL) -> Bool {

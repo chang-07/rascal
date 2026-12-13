@@ -174,6 +174,12 @@ enum FileOps {
         var applyAll: Conflict?
         var plan: [(src: URL, dst: URL, merge: Bool)] = []
         var hasDirectory = false
+        // Destinations already claimed by earlier steps of this plan. Two sources
+        // can share a name (Drop Stack, search results, Recents); without this
+        // both would target the same path and the second copy would overwrite
+        // the first (after a move had already deleted its source).
+        var planned = Set<String>()
+        let taken: (URL) -> Bool = { fm.fileExists(atPath: $0.path) || planned.contains($0.standardizedFileURL.path) }
         let dstStd = destination.standardizedFileURL.path
         for src in urls {
             let srcStd = src.standardizedFileURL.path
@@ -189,7 +195,10 @@ enum FileOps {
             if sameParent && !move {
                 // Copy into the same directory → unique-named duplicate (Finder
                 // behavior); don't raise a self-collision "already exists" prompt.
-                dst = uniqueDestination(dst)
+                dst = uniqueDestination(dst, isTaken: taken)
+            } else if !fm.fileExists(atPath: dst.path) && planned.contains(dst.standardizedFileURL.path) {
+                // Same name as an earlier source in this batch: keep both.
+                dst = uniqueDestination(dst, isTaken: taken)
             } else if fm.fileExists(atPath: dst.path) {
                 let canMerge = isDir(src) && isDir(dst)
                 var res: Conflict
@@ -203,12 +212,17 @@ enum FileOps {
                 if res == .merge && !canMerge { res = .keepBoth }
                 switch res {
                 case .skip: continue
-                case .keepBoth: dst = uniqueDestination(dst)
-                case .replace: try? fm.trashItem(at: dst, resultingItemURL: nil)
+                case .keepBoth: dst = uniqueDestination(dst, isTaken: taken)
+                case .replace:
+                    // A second same-named source can't replace what this batch
+                    // just placed there; keep both instead.
+                    if planned.contains(dst.standardizedFileURL.path) { dst = uniqueDestination(dst, isTaken: taken) }
+                    else { try? fm.trashItem(at: dst, resultingItemURL: nil) }
                 case .merge: merge = true
                 }
             }
             if isDir(src) { hasDirectory = true }
+            planned.insert(dst.standardizedFileURL.path)
             plan.append((src, dst, merge))
         }
         guard !plan.isEmpty else { return }
@@ -267,13 +281,16 @@ enum FileOps {
 
     /// "<base> 2.ext", "<base> 3.ext", … — first name that doesn't exist.
     static func uniqueDestination(_ url: URL) -> URL {
-        let fm = FileManager.default
+        uniqueDestination(url) { FileManager.default.fileExists(atPath: $0.path) }
+    }
+
+    static func uniqueDestination(_ url: URL, isTaken: (URL) -> Bool) -> URL {
         let dir = url.deletingLastPathComponent()
         let ext = url.pathExtension
         let base = url.deletingPathExtension().lastPathComponent
         var i = 2
         var candidate = url
-        while fm.fileExists(atPath: candidate.path) {
+        while isTaken(candidate) {
             let name = ext.isEmpty ? "\(base) \(i)" : "\(base) \(i).\(ext)"
             candidate = dir.appendingPathComponent(name)
             i += 1
