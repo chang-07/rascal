@@ -65,7 +65,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // to let the UI settle, and work queued with DispatchQueue.main.async
             // (directory model, git badges, sidebar cloud rows) can't run while
             // another main-queue block is executing. A run-loop block can.
-            RunLoop.main.perform { Snapshot.runStandalone(outDir: snapDir, appDelegate: self) }
+            RunLoop.main.perform { MainActor.assumeIsolated { Snapshot.runStandalone(outDir: snapDir, appDelegate: self) } }
             return
         }
         // Headless disk-usage probe — prints the scanner's total for a path so it
