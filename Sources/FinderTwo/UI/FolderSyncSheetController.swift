@@ -14,6 +14,10 @@ final class FolderSyncSheetController: NSWindowController, NSTableViewDataSource
     private let table = NSTableView()
     private let summary = NSTextField(labelWithString: "")
     private var entries: [FolderSync.Entry] = []
+    /// The folders `entries` was computed for. Apply refuses to run when the
+    /// fields no longer match, so old relative paths are never applied to
+    /// (and pruned from) a different folder.
+    private var comparedPaths: (source: String, destination: String)?
 
     static func show(for wc: BrowserWindowController, source: URL?) {
         guard let parent = wc.window else { return }
@@ -164,6 +168,7 @@ final class FolderSyncSheetController: NSWindowController, NSTableViewDataSource
             let result = FolderSync.compare(source: src, destination: dst)
             DispatchQueue.main.async {
                 self?.entries = result
+                self?.comparedPaths = (src.path, dst.path)
                 self?.table.reloadData()
                 self?.updateSummary()
             }
@@ -181,6 +186,11 @@ final class FolderSyncSheetController: NSWindowController, NSTableViewDataSource
     @objc private func doApply() {
         let src = URL(fileURLWithPath: sourceField.stringValue)
         let dst = URL(fileURLWithPath: destField.stringValue)
+        guard let compared = comparedPaths, compared.source == src.path, compared.destination == dst.path else {
+            summary.stringValue = "The folders changed since the last Compare. Click Compare first."
+            NSSound.beep()
+            return
+        }
 
         // Two-way: union both sides, newer wins, nothing deleted.
         if twoWayCheck.state == .on {
@@ -244,6 +254,15 @@ final class FolderSyncSheetController: NSWindowController, NSTableViewDataSource
             proceed()
         }
     }
+
+    // MARK: Test hooks
+    func testSetFolders(source: String, destination: String) {
+        sourceField.stringValue = source; destField.stringValue = destination
+    }
+    func testCompare() { doCompare() }
+    func testApply() { doApply() }
+    var testComparedEntryCount: Int { entries.count }
+    var testSummary: String { summary.stringValue }
 
     @objc private func closeSheet() {
         if let w = window, let parent = w.sheetParent { parent.endSheet(w) }

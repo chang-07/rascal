@@ -3243,6 +3243,26 @@ final class TestRunner {
         let sync = FolderSyncSheetController(target: wc, source: sandbox)
         _ = sync.window?.contentView
         assert("FolderSyncSheetController builds", sync.window?.contentView != nil, "nil")
+        // Apply after editing a folder field must not reuse the old Compare.
+        let fsStaleA = sandbox.appendingPathComponent("fs_stale_a")
+        let fsStaleB = sandbox.appendingPathComponent("fs_stale_b")
+        let fsStaleC = sandbox.appendingPathComponent("fs_stale_c")
+        for d in [fsStaleA, fsStaleB, fsStaleC] {
+            try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        }
+        try? "new".write(to: fsStaleA.appendingPathComponent("new.txt"), atomically: true, encoding: .utf8)
+        sync.testSetFolders(source: fsStaleA.path, destination: fsStaleB.path)
+        sync.testCompare()
+        let fsStaleDeadline = Date(timeIntervalSinceNow: 3)
+        while sync.testComparedEntryCount == 0 && Date() < fsStaleDeadline {
+            RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.01))
+        }
+        sync.testSetFolders(source: fsStaleA.path, destination: fsStaleC.path)
+        sync.testApply()
+        assert("Folder Sync refuses to apply an old Compare to a changed folder",
+               ((try? FileManager.default.contentsOfDirectory(atPath: fsStaleC.path)) ?? []).isEmpty
+                   && sync.testSummary.contains("Compare first"),
+               "summary=\(sync.testSummary)")
 
         // Disk analyzer window
         let disk = DiskAnalyzerWindowController(target: wc, rootURL: sandbox)

@@ -201,6 +201,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             wc.window?.makeKeyAndOrderFront(nil)
         }
         windowControllers.append(wc)
+        // A window is open again (e.g. reopened from the Dock after the last one
+        // closed), so the next close or quit must save its layout.
+        didSaveSessionSnapshot = false
         // One-shot observer that removes itself when the window closes. The token
         // lives in a tiny holder so the @Sendable block can reach it without
         // tripping Swift 6's "var mutated after capture by sendable closure".
@@ -212,7 +215,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if let self, let wc {
                 // Snapshot the closing window's layout while it's still intact, so
                 // closing the last window (then quitting) still restores its panes.
-                if !isHeadless { self.saveSessionSnapshot(for: wc) }
+                // Only for the last window: closing one of several must not stop
+                // the quit path from saving the windows that remain.
+                let isLast = self.windowControllers.allSatisfy { $0 === wc }
+                if !isHeadless && isLast { self.saveSessionSnapshot(for: wc) }
                 self.windowControllers.removeAll { $0 === wc }
             }
             if let token = box.token { NotificationCenter.default.removeObserver(token) }   // one-shot
