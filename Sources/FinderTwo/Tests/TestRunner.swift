@@ -283,10 +283,18 @@ final class TestRunner {
         try? FileManager.default.createDirectory(at: dupDst, withIntermediateDirectories: true)
         FileOps.transfer([dupA.appendingPathComponent("IMG.txt"), dupB.appendingPathComponent("IMG.txt")],
                          into: dupDst, move: false)
-        let dup2 = dupDst.appendingPathComponent("IMG 2.txt")
-        xferWait { FileManager.default.fileExists(atPath: dup2.path) }
-        let dupContents = Set(["IMG.txt", "IMG 2.txt"].compactMap {
-            try? String(contentsOf: dupDst.appendingPathComponent($0), encoding: .utf8) })
+        // The streamed copy creates the file before it writes the bytes, so
+        // wait for the queue to finish, not just for the file to appear.
+        func xferIdle() -> Bool {
+            TransferQueue.shared.snapshot.allSatisfy {
+                $0.state != .waiting && $0.state != .running && $0.state != .paused }
+        }
+        func dupRead() -> Set<String> {
+            Set(["IMG.txt", "IMG 2.txt"].compactMap {
+                try? String(contentsOf: dupDst.appendingPathComponent($0), encoding: .utf8) })
+        }
+        xferWait { xferIdle() && dupRead() == ["first", "second"] }
+        let dupContents = dupRead()
         assert("transfer keeps both same-named sources", dupContents == ["first", "second"],
                "got=\(dupContents)")
 
@@ -303,7 +311,7 @@ final class TestRunner {
         FileOps.transfer([linkSrc], into: linkDst, move: false)
         let linkCopy = linkDst.appendingPathComponent("linkpkg")
         let linkTool = linkCopy.appendingPathComponent("tool").path
-        xferWait { (try? FileManager.default.destinationOfSymbolicLink(atPath: linkTool)) != nil }
+        xferWait { xferIdle() && (try? FileManager.default.destinationOfSymbolicLink(atPath: linkTool)) != nil }
         assert("transfer copies a folder symlink as a symlink",
                (try? FileManager.default.destinationOfSymbolicLink(
                     atPath: linkCopy.appendingPathComponent("Versions/Current").path)) == "A", "not a link")
@@ -322,7 +330,7 @@ final class TestRunner {
         try? FileManager.default.createDirectory(at: tagDst, withIntermediateDirectories: true)
         FileOps.transfer([tagSrc], into: tagDst, move: false)
         let tagCopy = tagDst.appendingPathComponent("tagged.txt").path
-        xferWait { getxattr(tagCopy, tagName, nil, 0, 0, 0) > 0 }
+        xferWait { xferIdle() && getxattr(tagCopy, tagName, nil, 0, 0, 0) > 0 }
         assert("transfer keeps Finder tags on a copied file",
                getxattr(tagCopy, tagName, nil, 0, 0, 0) > 0, "tags dropped")
 
