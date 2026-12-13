@@ -2395,6 +2395,37 @@ final class TestRunner {
         assert("sidebar has favorites + locations",
                (sb?.testEntryTitles.count ?? 0) >= 5, "n=\(sb?.testEntryTitles.count ?? 0)")
 
+        // --- T50b: cloud-storage root enumeration completes and is well-formed.
+        // The scan reads ~/Library/CloudStorage (one visible directory per
+        // provider) plus the iCloud Drive CloudDocs folder, entirely on disk —
+        // no FileProvider XPC (NSFileProviderManager.getDomains only reports the
+        // calling app's OWN provider domains; a regular app gets error -2001).
+        // Disk-based means it must ALWAYS call back, providers or not.
+        // The synchronous scan is the core logic — deterministic to assert on.
+        // (enumerate() just runs it off-main and reports via main.async, which
+        // this harness's waitUntil cannot reliably drain.)
+        let fpLocations = FileProviderDomains.scan()
+        // Whatever came back must be well-formed: every resolved cloud root is
+        // an actual on-disk path the panes can open.
+        assert("cloud-storage scan yields resolvable, on-disk roots",
+               fpLocations.allSatisfy { FileManager.default.fileExists(atPath: $0.url.path) },
+               "got=\(fpLocations.map { $0.url.path })")
+        assert("cloud-storage scan skips leftover folders of removed domains",
+               FileProviderDomains.isLeftoverDomainFolder("iCloudDrive-iCloudDrive (2025-01-12 12:36 AM)")
+                   && FileProviderDomains.isLeftoverDomainFolder("GoogleDrive-a@b.com (2024-11-03 9:58 PM)")
+                   && !FileProviderDomains.isLeftoverDomainFolder("GoogleDrive-a@b.com")
+                   && !FileProviderDomains.isLeftoverDomainFolder("Dropbox (Personal)")
+                   && !fpLocations.contains { FileProviderDomains.isLeftoverDomainFolder($0.url.lastPathComponent) },
+               "got=\(fpLocations.map { $0.url.lastPathComponent })")
+        // On a machine with iCloud Drive configured the scan must find it.
+        let cloudDocs = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs")
+        if FileManager.default.fileExists(atPath: cloudDocs.path) {
+            assert("iCloud Drive is surfaced when CloudDocs exists",
+                   fpLocations.contains { $0.title == "iCloud Drive" },
+                   "got=\(fpLocations.map { $0.title })")
+        }
+
         // --- T51: Hotbar.setIds round-trips and fires notification ---
         let originalHotbar = HotbarView.currentIds()
         let customHotbar = ["file.new-folder", "edit.copy", "edit.paste"]

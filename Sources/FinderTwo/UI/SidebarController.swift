@@ -217,6 +217,12 @@ final class SidebarController: NSViewController, NSOutlineViewDataSource, NSOutl
         }
     }
 
+    /// Cloud-storage roots discovered via File Provider extensions. Resolved
+    /// asynchronously (see refreshFileProviderDomains) and folded into the
+    /// Locations section on the next rebuild. Empty until the first enumeration
+    /// returns, so no providers means no dangling rows.
+    private var fileProviderLocations: [FileProviderDomains.Location] = []
+
     var testEntryTitles: [String] {
         sections.flatMap { $0.items.map { $0.title } }
     }
@@ -375,6 +381,7 @@ final class SidebarController: NSViewController, NSOutlineViewDataSource, NSOutl
         buildSections()
         outline.reloadData()
         for s in sections { outline.expandItem(s) }
+        refreshFileProviderDomains()
 
         NotificationCenter.default.addObserver(self, selector: #selector(bookmarksChanged),
                                                name: SidebarBookmarks.didChange, object: nil)
@@ -389,6 +396,26 @@ final class SidebarController: NSViewController, NSOutlineViewDataSource, NSOutl
 
     @objc private func bookmarksChanged() {
         reloadPreservingSectionExpansion { buildSections() }
+    }
+
+    /// Enumerate cloud-storage (File Provider) domains off-main and fold the
+    /// results into the Locations section. Safe to call repeatedly; only rebuilds
+    /// the outline when the resolved set actually changes, so it won't fight the
+    /// asynchronously-loaded Tags section or cause flicker. No providers leaves
+    /// `fileProviderLocations` empty, so the section simply omits them.
+    private func refreshFileProviderDomains() {
+        // The headless suite builds dozens of windows; skip the per-sidebar
+        // rescan churn under test — TestRunner exercises
+        // FileProviderDomains.enumerate() directly instead.
+        if ProcessInfo.processInfo.environment["FT_HEADLESS_TESTING"] == "1" { return }
+        FileProviderDomains.enumerate { [weak self] locations in
+            guard let self else { return }
+            let newKeys = locations.map { $0.url.path }
+            let oldKeys = self.fileProviderLocations.map { $0.url.path }
+            guard newKeys != oldKeys else { return }
+            self.fileProviderLocations = locations
+            self.bookmarksChanged()   // rebuild + reload + re-expand
+        }
     }
 
     /// Tracks the global show-hidden default so we only rescan the tree when it
@@ -764,8 +791,26 @@ final class SidebarController: NSViewController, NSOutlineViewDataSource, NSOutl
                 defaultLocations.append(Entry(title: name, url: v, icon: icon))
             }
         }
-        var locationsByPath = Dictionary(uniqueKeysWithValues:
-            defaultLocations.map { ($0.url.standardizedFileURL.path, $0) })
+        // Cloud storage exposed via File Provider extensions (Google Drive,
+        // Dropbox, OneDrive, ShareFile, …). Resolved asynchronously elsewhere;
+        // here we just render whatever the last enumeration produced. The system
+        // icon for each on-disk root already carries the provider's badge.
+        let cloudFallback = NSImage(systemSymbolName: "cloud", accessibilityDescription: nil) ?? NSImage()
+        cloudFallback.size = NSSize(width: 16, height: 16)
+        for loc in fileProviderLocations where fm.fileExists(atPath: loc.url.path) {
+            let icon: NSImage
+            if !PermissionsManager.hasFullDiskAccess && PermissionsManager.isProtectedPath(loc.url.path) {
+                icon = cloudFallback
+            } else {
+                let resolved = NSWorkspace.shared.icon(forFile: loc.url.path)
+                resolved.size = NSSize(width: 16, height: 16)
+                icon = resolved
+            }
+            defaultLocations.append(Entry(title: loc.title, url: loc.url, icon: icon))
+        }
+        var locationsByPath = Dictionary(
+            defaultLocations.map { ($0.url.standardizedFileURL.path, $0) },
+            uniquingKeysWith: { first, _ in first })
         for url in SidebarLayout.customLocations() where fm.fileExists(atPath: url.path) {
             if let entry = makeEntry(url.lastPathComponent, url.path, fallback: NSImage.folderName) {
                 locationsByPath[url.standardizedFileURL.path] = entry
