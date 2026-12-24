@@ -97,7 +97,11 @@ final class GalleryViewController: NSViewController, ThemeObserving {
             b.imagePosition = .imageOnly
             b.bezelStyle = .smallSquare
             b.isBordered = true
-            let icon = IconCache.shared.icon(for: item)
+            // IconCache hands out SHARED NSImage instances (one per extension, one
+            // folder icon). Resizing the shared one in place made every other view
+            // that draws it at its natural size — the column view's NSBrowserCell —
+            // show 56pt icons after Gallery had been opened once. Resize a copy.
+            let icon = IconCache.shared.icon(for: item).copy() as! NSImage
             icon.size = NSSize(width: 56, height: 56)
             b.image = icon
             b.translatesAutoresizingMaskIntoConstraints = false

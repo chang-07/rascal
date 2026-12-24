@@ -3459,6 +3459,13 @@ final class TestRunner {
         _ = gallery.view
         gallery.reload((try? FileManager.default.contentsOfDirectory(at: sandbox, includingPropertiesForKeys: nil))?.compactMap { FileItem.load($0) } ?? [])
         assert("GalleryViewController builds + reloads", gallery.view.subviews.isEmpty == false, "empty")
+        // Regression (column view showed 56pt, overlapping icons after Gallery was
+        // opened): the gallery strip must not resize IconCache's shared images.
+        let galleryItems = (try? FileManager.default.contentsOfDirectory(at: sandbox, includingPropertiesForKeys: nil))?.compactMap { FileItem.load($0) } ?? []
+        let sizesAfterGallery = galleryItems.map { IconCache.shared.icon(for: $0).size }
+        assert("gallery leaves shared IconCache icons at 16×16",
+               !galleryItems.isEmpty && sizesAfterGallery.allSatisfy { $0 == NSSize(width: 16, height: 16) },
+               "items=\(galleryItems.count) sizes=\(Set(sizesAfterGallery.map { "\($0.width)x\($0.height)" }))")
 
         // --- Permissions: once-only onboarding + Full Disk Access detection ---
         let permOnboard = PermissionsOnboardingController()
