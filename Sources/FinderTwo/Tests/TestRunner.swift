@@ -869,6 +869,60 @@ final class TestRunner {
             }
         }
         pane.setViewMode(.list)
+
+        // --- T31b2: Column View rows describe the folder they show ---
+        // Regression (phantom rows): NSBrowser loads column N+1 when a folder is
+        // clicked BEFORE the action reaches us. The old parallel `columnURLs` array
+        // was one step behind then, so the new column got the PARENT's row count
+        // (5 rows for a 2-item folder; the extra rows drew as blank folders).
+        let colRoot = sandbox.appendingPathComponent("colrows")
+        let colSub = colRoot.appendingPathComponent("A-sub")
+        try? FileManager.default.createDirectory(at: colSub, withIntermediateDirectories: true)
+        for n in ["B-dir", "C-dir"] {
+            try? FileManager.default.createDirectory(at: colRoot.appendingPathComponent(n), withIntermediateDirectories: true)
+        }
+        for n in ["d.pdf", "e.pdf"] { try? "x".write(to: colRoot.appendingPathComponent(n), atomically: true, encoding: .utf8) }
+        for n in ["one.pdf", "two.docx"] { try? "x".write(to: colSub.appendingPathComponent(n), atomically: true, encoding: .utf8) }
+        pane.navigate(to: colRoot); pane.testReloadSync()
+        pane.setViewMode(.columns)
+        if let cvc = pane.testColumnVC {
+            cvc.reload()
+            assert("column 0 lists the root (5 entries)", cvc.testColumnRows(0).count == 5, "got \(cvc.testColumnRows(0))")
+            if let subRow = cvc.testRowIndex(named: "A-sub", inColumn: 0),
+               cvc.testSelectRowWithoutAction(subRow, inColumn: 0) {
+                // NSBrowser asks for column 1 at this point, before the action.
+                let rows = cvc.testColumnRows(1)
+                assert("new column has the subfolder's row count before the action",
+                       rows.count == 2, "got \(rows.count) rows: \(rows.titles)")
+                assert("new column rows are the subfolder's entries",
+                       rows.titles == ["one.pdf", "two.docx"], "got \(rows.titles)")
+                cvc.testSendSelectionAction()
+                assert("after the action there are exactly 2 columns", cvc.testColumnCount == 2, "got \(cvc.testColumnCount)")
+                // Select a file in column 1: the status bar counts column 1 (2 items).
+                if cvc.testSelectRowWithoutAction(0, inColumn: 1) {
+                    cvc.testSendSelectionAction()
+                    assert("status count uses the selected column", cvc.activeColumnEntryCount == 2,
+                           "got \(cvc.activeColumnEntryCount)")
+                    assert("selecting a file ends the browser at its column", cvc.testColumnCount == 2,
+                           "got \(cvc.testColumnCount)")
+                    assert("pane selection is the column-1 file",
+                           pane.selectedURLs().map(\.lastPathComponent) == ["one.pdf"], "got \(pane.selectedURLs())")
+                }
+            }
+            // Theme: cells use the theme font and label color (not a fixed 13pt
+            // system font / default text color).
+            let prevTheme = ThemeManager.shared.current.id
+            if let custom = ThemeManager.shared.available.first(where: { $0.id != "system" }) {
+                ThemeManager.shared.setTheme(id: custom.id)
+                let cell = NSBrowserCell()
+                cvc.browser(NSBrowser(), willDisplayCell: cell, atRow: 0, column: 0)
+                let color = cell.attributedStringValue.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor
+                assert("column cell uses the theme label color", color == custom.labelPrimary, "got \(String(describing: color))")
+                assert("column cell uses the theme font", cell.font == ThemeManager.shared.font(), "got \(String(describing: cell.font))")
+                ThemeManager.shared.setTheme(id: prevTheme)
+            }
+        }
+        pane.setViewMode(.list)
         pane.navigate(to: sandbox); pane.testReloadSync()
 
         // --- T31c: case-only rename (report.txt → Report.txt) must work ---

@@ -1055,9 +1055,20 @@ final class PaneController: NSViewController, DirectoryModelDelegate, FileListDe
     private func updateStatus() {
         updatePreviewContent()
         updateGitDiffContent()
-        let total = activeTab.model.items.count
-        let selected = activeTab.model.items.filter { item in
-            selection.urls.contains { $0.standardizedFileURL.resolvingSymlinksInPath().path == item.url.standardizedFileURL.resolvingSymlinksInPath().path }
+        // Column View: the selection can sit in a deeper column than the folder the
+        // model lists, so count that column's entries and read the selected items
+        // from disk. (Counting the model showed e.g. "1 of 5 selected" for a file in
+        // a 2-item subfolder, with no size, because the file is not in the model.)
+        let columnView = viewMode == .columns ? columnVC : nil
+        let total = columnView?.activeColumnEntryCount ?? activeTab.model.items.count
+        let selected: [FileItem]
+        if columnView != nil {
+            // One stat per selected item; skip the size sum for huge selections.
+            selected = selection.urls.count <= 500 ? selection.urls.compactMap { FileItem.load($0) } : []
+        } else {
+            selected = activeTab.model.items.filter { item in
+                selection.urls.contains { $0.standardizedFileURL.resolvingSymlinksInPath().path == item.url.standardizedFileURL.resolvingSymlinksInPath().path }
+            }
         }
         let selectedCount = selection.urls.count
         let freeStr = currentFreeBytesString()

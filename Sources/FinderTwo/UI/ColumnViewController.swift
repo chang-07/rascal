@@ -24,6 +24,16 @@ private final class FixedWidthBrowser: NSBrowser {
     }
 }
 
+/// Browser cell whose selection band follows the active theme (the List view's
+/// rows use `selectionBackground`; a bare NSBrowserCell always used the system
+/// accent). The System theme keeps AppKit's default highlight.
+private final class ThemedBrowserCell: NSBrowserCell {
+    override func highlightColor(in controlView: NSView) -> NSColor? {
+        let t = ThemeManager.shared.current
+        return t.id == "system" ? super.highlightColor(in: controlView) : t.selectionBackground
+    }
+}
+
 /// NSBrowser-based Miller column view. The browser owns the per-column data
 /// (each column is the contents of one path component); we drive its delegate
 /// from the active tab's DirectoryModel for the root and use direct filesystem
@@ -32,8 +42,15 @@ final class ColumnViewController: NSViewController, NSBrowserDelegate, ThemeObse
 
     weak var pane: PaneController?
     private let browser = FixedWidthBrowser()
-    /// For each column index, the directory URL whose contents that column shows.
-    private var columnURLs: [URL] = []
+    /// The directory column 0 shows. Deeper columns are NOT tracked in a parallel
+    /// array: NSBrowser loads column N+1 by itself when a folder is clicked, and it
+    /// asks `numberOfRowsInColumn:` before our action handler runs. A separate
+    /// `columnURLs` array was one step behind at that moment, so the new column
+    /// got the row count of a different folder — the extra rows drew as empty
+    /// "phantom" folders with disclosure arrows. `directory(forColumn:)` derives
+    /// every column from the browser's own selection instead, so the row count
+    /// and the cell contents always describe the same folder.
+    private var rootURL: URL?
 
     init(pane: PaneController) {
         self.pane = pane
@@ -44,7 +61,7 @@ final class ColumnViewController: NSViewController, NSBrowserDelegate, ThemeObse
     override func loadView() {
         browser.translatesAutoresizingMaskIntoConstraints = true   // autoresizing, not constraints (see host setup)
         browser.delegate = self
-        browser.cellPrototype = NSBrowserCell()
+        browser.cellPrototype = ThemedBrowserCell()
         browser.hasHorizontalScroller = true
         browser.minColumnWidth = 180
         // Fixed-width columns, no user/auto column resizing. .userColumnResizing
@@ -92,16 +109,39 @@ final class ColumnViewController: NSViewController, NSBrowserDelegate, ThemeObse
         } else {
             browser.backgroundColor = t.background
         }
+        // NSBrowser configures a cell once, when the cell is loaded, and does not
+        // repaint columns it already made with a new background. Rebuild the
+        // columns along the current path so the new font, text color, selection
+        // color and background reach every column, not only the ones made after
+        // the theme change.
+        guard rootURL != nil else { return }
+        let path = browser.path()
+        browser.loadColumnZero()
+        if path.count > 1 { browser.setPath(path) }
+        browser.needsDisplay = true
     }
 
     func reload() {
         guard let pane = pane else { return }
         entryCache.removeAll()
-        columnURLs = [pane.currentURL]
+        rootURL = pane.currentURL
         browser.loadColumnZero()
     }
 
-    private struct ColEntry { let url: URL; let isDir: Bool }
+    /// The folder whose contents `column` shows: the root for column 0, else the
+    /// folder selected in the column to its left. nil when that column has no
+    /// single selected folder (then NSBrowser should not show the column at all).
+    private func directory(forColumn column: Int) -> URL? {
+        guard let root = rootURL, column >= 0 else { return nil }
+        if column == 0 { return root }
+        guard let parent = directory(forColumn: column - 1) else { return nil }
+        let row = browser.selectedRow(inColumn: column - 1)
+        let kids = entries(in: parent)
+        guard row >= 0, kids.indices.contains(row), kids[row].isDir else { return nil }
+        return kids[row].url
+    }
+
+    private struct ColEntry { let url: URL; let isDir: Bool; let isHidden: Bool }
     /// Per-directory listing cache. NSBrowser calls `entries(in:)` once per
     /// visible cell *and* per row count, so without this the whole directory is
     /// re-read and re-stat-ed on every redraw — and resolving `isDir` once per
@@ -115,7 +155,7 @@ final class ColumnViewController: NSViewController, NSBrowserDelegate, ThemeObse
         let showHidden = pane?.testModel.showHidden ?? false
         let resolved: [ColEntry] = FastDirScan.list(url).compactMap { e in
             if !showHidden && e.isHidden { return nil }
-            return ColEntry(url: e.url, isDir: e.isDirectory)
+            return ColEntry(url: e.url, isDir: e.isDirectory, isHidden: e.isHidden)
         }
         let sorted = resolved.sorted { a, b in
             if a.isDir != b.isDir { return a.isDir }
@@ -128,38 +168,93 @@ final class ColumnViewController: NSViewController, NSBrowserDelegate, ThemeObse
     // MARK: NSBrowserDelegate
 
     func browser(_ sender: NSBrowser, numberOfRowsInColumn column: Int) -> Int {
-        guard let url = columnURLs.indices.contains(column) ? columnURLs[column] : columnURLs.last
-        else { return 0 }
+        guard let url = directory(forColumn: column) else { return 0 }
         return entries(in: url).count
     }
 
     func browser(_ sender: NSBrowser, willDisplayCell cell: Any, atRow row: Int, column: Int) {
-        guard let cell = cell as? NSBrowserCell,
-              let url = columnURLs.indices.contains(column) ? columnURLs[column] : nil else { return }
+        guard let cell = cell as? NSBrowserCell, let url = directory(forColumn: column) else { return }
         let kids = entries(in: url)
         guard kids.indices.contains(row) else { return }
         let kid = kids[row]
-        cell.title = kid.url.lastPathComponent
         cell.isLeaf = !kid.isDir
-        // A bare NSBrowserCell is just text — give it the file icon + a clean font so
-        // the column view reads like a real file browser instead of a plain list.
-        cell.font = .systemFont(ofSize: 13)
-        cell.image = IconCache.shared.icon(forURL: kid.url, isDirectory: kid.isDir)
+        // Same font and label colors as the List view's name cell: the theme's
+        // (possibly monospaced) font at the user's size, and the theme palette for
+        // custom themes. The System theme keeps semantic colors for light/dark.
+        let t = ThemeManager.shared.current
+        let font = ThemeManager.shared.font()
+        cell.font = font
+        let name = kid.url.lastPathComponent
+        if t.id == "system" {
+            cell.title = name
+        } else {
+            cell.attributedStringValue = NSAttributedString(string: name, attributes: [
+                .font: font,
+                .foregroundColor: kid.isHidden ? t.labelTertiary : t.labelPrimary,
+            ])
+        }
+        // NSBrowserCell draws its image at the image's own size. IconCache icons
+        // are shared NSImage instances, so never trust (or change) their size:
+        // draw a 16pt copy if anything left one at another size.
+        let icon = IconCache.shared.icon(forURL: kid.url, isDirectory: kid.isDir)
+        if icon.size == Self.iconSize {
+            cell.image = icon
+        } else {
+            let small = icon.copy() as! NSImage
+            small.size = Self.iconSize
+            cell.image = small
+        }
     }
+    private static let iconSize = NSSize(width: 16, height: 16)
 
     /// Verify hook: drill into the first subfolder of the deepest column (push a column).
     @discardableResult
     func testDrillIntoFirstFolder() -> Bool {
-        let col = max(0, columnURLs.count - 1)
-        guard columnURLs.indices.contains(col) else { return false }
-        let kids = entries(in: columnURLs[col])
+        let col = max(0, browser.lastColumn)
+        guard let dir = directory(forColumn: col) else { return false }
+        let kids = entries(in: dir)
         guard let row = kids.firstIndex(where: { $0.isDir }) else { return false }
         browser.selectRow(row, inColumn: col)
         handleSelection()
         return true
     }
-    var testColumnCount: Int { columnURLs.count }
+    var testColumnCount: Int { browser.lastColumn + 1 }
     var testBrowserWidth: CGFloat { browser.frame.width }
+    /// Test hook: what the browser itself reports for `column` (row count, and
+    /// the titles of rows the delegate filled in).
+    func testColumnRows(_ column: Int) -> (count: Int, titles: [String]) {
+        let n = browser(browser, numberOfRowsInColumn: column)
+        let titles: [String] = (0..<n).map { row in
+            let cell = ThemedBrowserCell()
+            browser(browser, willDisplayCell: cell, atRow: row, column: column)
+            return cell.stringValue
+        }
+        return (n, titles)
+    }
+
+    /// Test hook: select a row the way a mouse click does BEFORE the action is
+    /// sent (NSBrowser selects, then loads column N+1, then calls the action).
+    /// Returns false when the selection did not register (headless NSBrowser).
+    @discardableResult
+    func testSelectRowWithoutAction(_ row: Int, inColumn column: Int) -> Bool {
+        browser.selectRow(row, inColumn: column)
+        return browser.selectedRow(inColumn: column) == row
+    }
+    func testSendSelectionAction() { handleSelection() }
+    func testRowIndex(named name: String, inColumn column: Int) -> Int? {
+        guard let dir = directory(forColumn: column) else { return nil }
+        return entries(in: dir).firstIndex { $0.url.lastPathComponent == name }
+    }
+
+    /// Number of entries in the column that holds the selection (or column 0 when
+    /// nothing is selected) — what the status bar's "N items" / "x of N" counts.
+    /// The pane's model only knows the root folder, so in Column View it showed
+    /// the root's count while the selection sat in a deeper column.
+    var activeColumnEntryCount: Int {
+        let col = max(0, browser.selectedColumn)
+        guard let dir = directory(forColumn: col) else { return 0 }
+        return entries(in: dir).count
+    }
 
     /// Reports the URLs selected in the active (deepest selected) column so the
     /// pane can run file commands (cut/copy/Get Info/…) on the real selection.
@@ -168,8 +263,8 @@ final class ColumnViewController: NSViewController, NSBrowserDelegate, ThemeObse
     /// URLs currently highlighted in the active column (supports multi-select).
     func selectedURLs() -> [URL] {
         let col = browser.selectedColumn
-        guard col >= 0, columnURLs.indices.contains(col) else { return [] }
-        let kids = entries(in: columnURLs[col])
+        guard col >= 0, let dir = directory(forColumn: col) else { return [] }
+        let kids = entries(in: dir)
         return (browser.selectedRowIndexes(inColumn: col) ?? IndexSet()).compactMap {
             kids.indices.contains($0) ? kids[$0].url : nil
         }
@@ -178,23 +273,27 @@ final class ColumnViewController: NSViewController, NSBrowserDelegate, ThemeObse
     @objc private func handleSelection() {
         // When a row in column N is selected, push column N+1 if it's a folder.
         let col = browser.selectedColumn
-        guard col >= 0, columnURLs.indices.contains(col) else { onSelectionChange?([]); return }
-        let kids = entries(in: columnURLs[col])
-        let selUrls = (browser.selectedRowIndexes(inColumn: col) ?? IndexSet()).compactMap {
-            kids.indices.contains($0) ? kids[$0].url : nil
-        }
-        // The single highlighted row drills into a folder (push column N+1).
+        guard col >= 0, let dir = directory(forColumn: col) else { onSelectionChange?([]); return }
+        let kids = entries(in: dir)
+        let rows = browser.selectedRowIndexes(inColumn: col) ?? IndexSet()
+        let selUrls = rows.compactMap { kids.indices.contains($0) ? kids[$0].url : nil }
+        // A single selected folder shows its contents in column N+1; anything else
+        // (a file, several rows) ends the browser at column N. Mouse clicks already
+        // get this from NSBrowser; programmatic selection (vim keys, test hooks)
+        // does not, so make it true either way. Never add a column on top of one
+        // NSBrowser already loaded.
         let row = browser.selectedRow(inColumn: col)
-        if row >= 0, kids.indices.contains(row) {
-            let sel = kids[row]
-            if columnURLs.count > col + 1 {
-                columnURLs = Array(columnURLs.prefix(col + 1))
-            }
-            if sel.isDir {
-                columnURLs.append(sel.url)
+        if rows.count == 1, kids.indices.contains(row), kids[row].isDir {
+            if browser.lastColumn == col {
                 browser.addColumn()
-                browser.scrollColumnToVisible(col + 1)
+            } else {
+                // Column N+1 exists: reload it (it may still show an earlier
+                // selection) and make it the last one.
+                browser.reloadColumn(col + 1)
             }
+            browser.scrollColumnToVisible(col + 1)
+        } else if browser.lastColumn > col {
+            browser.lastColumn = col
         }
         onSelectionChange?(selUrls)
     }
@@ -210,10 +309,10 @@ final class ColumnViewController: NSViewController, NSBrowserDelegate, ThemeObse
 
     @objc private func handleDoubleClick() {
         let col = browser.selectedColumn
-        guard col >= 0, columnURLs.indices.contains(col) else { return }
+        guard col >= 0, let dir = directory(forColumn: col) else { return }
         let row = browser.selectedRow(inColumn: col)
         guard row >= 0 else { return }
-        let kids = entries(in: columnURLs[col])
+        let kids = entries(in: dir)
         guard kids.indices.contains(row) else { return }
         let sel = kids[row]
         if sel.isDir {
