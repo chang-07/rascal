@@ -21,10 +21,17 @@ APP="$ROOT/build/Rascal.app"
 DMG="$ROOT/build/Rascal${SUFFIX}.dmg"
 VOL="Rascal"
 
-# Always compile a fresh release bundle (optionally for a specific arch).
-echo "→ Building fresh release bundle${ARCH:+ ($ARCH)}…"
-rm -rf "$APP"
-ARCH="$ARCH" "$ROOT/build.sh" release >/dev/null
+# Compile a fresh release bundle (optionally for a specific arch), unless
+# SKIP_BUILD=1: notarize.sh builds, signs and notarizes the app first, and a
+# rebuild here would throw that signature away.
+if [[ "${SKIP_BUILD:-}" == "1" ]]; then
+    [[ -d "$APP" ]] || { echo "✗ SKIP_BUILD=1 but $APP does not exist"; exit 1; }
+    echo "→ Using the existing bundle at $APP"
+else
+    echo "→ Building fresh release bundle${ARCH:+ ($ARCH)}…"
+    rm -rf "$APP"
+    ARCH="$ARCH" "$ROOT/build.sh" release >/dev/null
+fi
 
 echo "→ Staging disk image contents…"
 STAGE="$(mktemp -d)"

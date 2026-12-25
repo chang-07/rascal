@@ -61,7 +61,6 @@ final class ColumnViewController: NSViewController, NSBrowserDelegate, ThemeObse
     override func loadView() {
         browser.translatesAutoresizingMaskIntoConstraints = true   // autoresizing, not constraints (see host setup)
         browser.delegate = self
-        browser.cellPrototype = ThemedBrowserCell()
         browser.hasHorizontalScroller = true
         browser.minColumnWidth = 180
         // Fixed-width columns, no user/auto column resizing. .userColumnResizing
@@ -109,6 +108,13 @@ final class ColumnViewController: NSViewController, NSBrowserDelegate, ThemeObse
         } else {
             browser.backgroundColor = t.background
         }
+        // Fit the row to the theme font: the browser sizes its rows from the cell
+        // prototype, so a prototype with the 13pt default font clipped the
+        // descenders of larger or monospaced theme fonts. (NSBrowser.rowHeight is
+        // not an option: it raises unless the item-based delegate API is used.)
+        let proto = ThemedBrowserCell()
+        proto.font = ThemeManager.shared.font()
+        browser.cellPrototype = proto
         // NSBrowser configures a cell once, when the cell is loaded, and does not
         // repaint columns it already made with a new background. Rebuild the
         // columns along the current path so the new font, text color, selection
@@ -185,12 +191,17 @@ final class ColumnViewController: NSViewController, NSBrowserDelegate, ThemeObse
         let font = ThemeManager.shared.font()
         cell.font = font
         let name = kid.url.lastPathComponent
+        // One line, truncated in the middle like Finder. Without this a long name
+        // wraps at the space and the row shows only its first word.
+        cell.wraps = false
+        cell.lineBreakMode = .byTruncatingMiddle
         if t.id == "system" {
             cell.title = name
         } else {
             cell.attributedStringValue = NSAttributedString(string: name, attributes: [
                 .font: font,
                 .foregroundColor: kid.isHidden ? t.labelTertiary : t.labelPrimary,
+                .paragraphStyle: Self.titleStyle,
             ])
         }
         // NSBrowserCell draws its image at the image's own size. IconCache icons
@@ -206,6 +217,11 @@ final class ColumnViewController: NSViewController, NSBrowserDelegate, ThemeObse
         }
     }
     private static let iconSize = NSSize(width: 16, height: 16)
+    private static let titleStyle: NSParagraphStyle = {
+        let p = NSMutableParagraphStyle()
+        p.lineBreakMode = .byTruncatingMiddle
+        return p
+    }()
 
     /// Verify hook: drill into the first subfolder of the deepest column (push a column).
     @discardableResult
